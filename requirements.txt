@@ -1,0 +1,3 @@
+# Only the prod send path needs AWS. Everything else (collect, generate,
+# render, the example) runs on the standard library.
+boto3>=1.28
