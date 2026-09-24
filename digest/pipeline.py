@@ -11,16 +11,24 @@ Stages, in order, each independently testable:
 To adopt: subclass SectionSelector (sections.py), return your selectors from
 get_selectors() below, set your env vars, and schedule lambda_handler on
 EventBridge (cron).
+
+Retries are safe. Each run gets a deterministic run id from its schedule
+period (runid.py), and the prod send records every recipient in a sent-log
+(sentlog.py). Re-running the same period sends only to recipients not yet
+sent.
 """
 import json
 import logging
 import os
 from datetime import datetime, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 from .formatter import EmailFormatter
+from .runid import make_run_id, scheduled_time, slugify
 from .sections import SectionSelector
 from .sender import EmailSender
+from .sentlog import PostgresSentLog, SentLog
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +43,9 @@ class DigestGenerator:
         self.formatter = formatter or EmailFormatter()
         self.digest_name = digest_name
 
-    def generate(self) -> Dict[str, Any]:
+    def generate(self, as_of: Optional[datetime] = None) -> Dict[str, Any]:
+        """Collect and render. `as_of` dates the digest (default now); pass
+        the scheduled time so a retry renders the same title."""
         sections: Dict[str, Any] = {}
         total_items = 0
         for selector in self.selectors:
@@ -55,7 +65,7 @@ class DigestGenerator:
                     "error": str(e),
                 }
 
-        now = datetime.now(timezone.utc)
+        now = as_of or datetime.now(timezone.utc)
         title = f"{self.digest_name} — {now.strftime('%B %d, %Y')}"
         email = self.formatter.format(title=title, sections=sections, date=now)
 
@@ -79,12 +89,33 @@ def get_selectors() -> List[SectionSelector]:
     return [ExampleSection()]
 
 
+def get_sent_log() -> SentLog:
+    """Override point: the sent-log for prod sends.
+
+    Default: Postgres at DIGEST_DATABASE_URL (apply
+    sql/001_digest_sent_log.sql first). Prod refuses to send without it.
+    """
+    dsn = os.environ.get("DIGEST_DATABASE_URL")
+    if not dsn:
+        raise RuntimeError(
+            "DIGEST_DATABASE_URL is not set: prod sends need the sent-log, "
+            "or a retried run would re-mail every recipient")
+    return PostgresSentLog.connect(dsn)
+
+
 def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     """Lambda entry point.
+
+    Event: an EventBridge scheduled event; its `time` names the period. For
+    a manual re-run of a past period, pass {"time": "<ISO time in it>"}.
 
     Env:
         ENVIRONMENT          dev|prod — emails only send in prod
         DIGEST_NAME          digest title (default "Digest")
+        DIGEST_KEY           stable id in the run id (default: DIGEST_NAME slug)
+        DIGEST_SCHEDULE      hourly|daily|weekly|monthly (default daily)
+        DIGEST_TIMEZONE      IANA zone for period boundaries (default UTC)
+        DIGEST_DATABASE_URL  Postgres DSN for the sent-log (required in prod)
         DIGEST_SUBJECT_PREFIX prepended to the email subject (default "")
         SENDER_EMAIL         From: address (default digest@example.com)
         MAX_BATCH_SIZE       SES recipients per batch (default 10)
@@ -95,39 +126,52 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     environment = os.environ.get("ENVIRONMENT", "dev")
     send_emails = environment == "prod"
     digest_name = os.environ.get("DIGEST_NAME", "Digest")
+    digest_key = os.environ.get("DIGEST_KEY") or slugify(digest_name)
+    schedule = os.environ.get("DIGEST_SCHEDULE", "daily")
+    tz = os.environ.get("DIGEST_TIMEZONE", "UTC")
     subject_prefix = os.environ.get("DIGEST_SUBJECT_PREFIX", "")
 
     try:
+        when = scheduled_time(event, now=start)
+        run_id = make_run_id(digest_key, schedule, when, tz)
+        logger.info(f"Digest run {run_id}")
+
         generator = DigestGenerator(
             selectors=get_selectors(),
             digest_name=digest_name,
         )
-        digest = generator.generate()
+        digest = generator.generate(as_of=when.astimezone(ZoneInfo(tz)))
         if not digest.get("success"):
             raise RuntimeError(digest.get("error", "generation failed"))
 
-        emails_sent = 0
+        send_result: Dict[str, Any] = {}
         if send_emails:
+            sent_log = get_sent_log()
             sender = EmailSender()
             subject = f"{subject_prefix}{digest['digest_title']}".strip()
-            result = sender.send_to_subscribers(
+            send_result = sender.send_to_subscribers(
                 subscribers=_load_subscribers(),
                 subject=subject,
                 html_body=digest["email"]["html"],
                 text_body=digest["email"]["text"],
+                run_id=run_id,
+                sent_log=sent_log,
             )
-            emails_sent = result.get("emails_sent", 0)
-            if not result.get("success"):
+            if not send_result.get("success"):
+                # Partial failure: re-running the same period retries only
+                # the failed recipients.
                 return {"statusCode": 500,
-                        "body": json.dumps({"success": False, **result})}
+                        "body": json.dumps({"success": False, **send_result})}
         else:
             logger.info("Skipping email send (not in prod)")
 
         elapsed_ms = (datetime.now(timezone.utc) - start).total_seconds() * 1000
         return {"statusCode": 200, "body": json.dumps({
             "success": True,
+            "run_id": run_id,
             "digest_title": digest["digest_title"],
-            "emails_sent": emails_sent,
+            "emails_sent": send_result.get("emails_sent", 0),
+            "skipped_already_sent": send_result.get("skipped_already_sent", 0),
             "items": digest["metadata"]["total_items"],
             "processing_time_ms": elapsed_ms,
             # Full email only outside prod — eyeball it in dev.

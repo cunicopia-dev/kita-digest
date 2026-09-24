@@ -1,3 +1,4 @@
-# Only the prod send path needs AWS. Everything else (collect, generate,
-# render, the example) runs on the standard library.
+# Only the prod send path needs these. Everything else (collect, generate,
+# render, the example) runs on the standard library. Both are imported lazily.
 boto3>=1.28
+psycopg[binary]>=3.1   # sent-log (PostgresSentLog)
