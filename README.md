@@ -174,3 +174,10 @@ This is the send mechanics and the stage layout, not content. Your selectors,
 your subscriber query, and your template copy are the actual work — this
 framework just makes sure the plumbing (batching, personalization, gating,
 both bodies) is already solved.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+If you build on kita-digest, keep the NOTICE with your copy.
+
+kita-digest is part of [kita](https://github.com/cunicopia-dev/kita), a kit of small parts for building micro-SaaS.
