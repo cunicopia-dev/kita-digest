@@ -1,7 +1,7 @@
 # kita-digest
 
 Scheduled email digest / notification pipeline for micro-SaaS. Part of the
-[kita](https://github.com/cunicopia-dev) framework (Keith's Information
+[kita](https://github.com/cunicopia-dev/kita) framework (Keith's Information
 Technology Architecture).
 
 Four stages, each independently testable:
